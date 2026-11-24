@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,7 +81,7 @@ STAR_COUNTS = {
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Keyword → short display name for the 7 clinics in the daily summary.
+# Keyword → short display name for the 11 clinics in the daily summary.
 # First matching keyword wins, so order matters (longer/specific first).
 CLINIC_KEYWORDS = [
     ("Kasavanahalli", "Kasavanahalli"),
@@ -92,6 +93,10 @@ CLINIC_KEYWORDS = [
     ("HSR",           "HSR Layout"),
     ("Yelahanka",     "Yelahanka"),
     ("Thanisandra",   "Thanisandra"),
+    ("Kammanahalli",  "Kammanahalli"),
+    ("Akshayanagar",  "Akshayanagar"),
+    ("RR Nagar",      "RR Nagar"),
+    ("Sarjapura",     "Sarjapura"),
 ]
 
 # Display order in the summary table
@@ -103,7 +108,16 @@ SUMMARY_CLINICS = [
     "Electronic City",
     "Yelahanka",
     "Thanisandra",
+    "Kammanahalli",
+    "Akshayanagar",
+    "RR Nagar",
+    "Sarjapura",
 ]
+
+# Tab (in the same spreadsheet) holding each clinic's current Google-page
+# rating + review count. Written by update_gmb_stats() every run; read by the
+# Apps Script daily summary (apps-script/Code.gs) for the GMB★ / GMB# columns.
+GMB_STATS_TAB = "GMB Stats"
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -283,17 +297,50 @@ def get_clinic_short_name(location_title):
     return None
 
 
-def get_location_avg_rating(creds, account_name, location_name):
-    """Fetch the overall average star rating for a location from the GBP API."""
+def get_location_stats(creds, account_name, location_name):
+    """
+    Return (averageRating, totalReviewCount) for a location, as shown on its
+    Google page. Either value is None if the API call fails or omits it.
+    """
     headers = {"Authorization": f"Bearer {creds.token}"}
     url = f"{GBP_REVIEWS_API}/{account_name}/{location_name}/reviews"
-    try:
-        resp = requests.get(url, headers=headers, params={"pageSize": 1}, timeout=30)
-        if resp.status_code == 200:
-            return resp.json().get("averageRating")
-    except requests.exceptions.RequestException:
-        pass
-    return None
+    for attempt in range(3):  # transient 429/5xx/timeouts do happen
+        try:
+            resp = requests.get(url, headers=headers, params={"pageSize": 1}, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data.get("averageRating"), data.get("totalReviewCount")
+            logger.warning("  Stats fetch %s: HTTP %s", location_name, resp.status_code)
+        except requests.exceptions.RequestException as e:
+            logger.warning("  Stats fetch %s: %s", location_name, e)
+        time.sleep(2 * (attempt + 1))
+    return None, None
+
+
+def get_location_exact_stats(creds, account_name, location_name):
+    """
+    Return (exact_average, review_count) computed from every review's stars.
+    The API's own `averageRating` is already rounded to 1 decimal (e.g. a true
+    4.867 comes back as 4.9), which is too coarse for "how many 5★ to reach X"
+    math. Returns (None, None) if the reviews can't be fetched.
+    """
+    for attempt in range(3):
+        try:
+            reviews = get_reviews(creds, account_name, location_name)
+            stars = [STAR_COUNTS.get(r.get("starRating", ""), 0) for r in reviews]
+            stars = [x for x in stars if x]
+            if stars:
+                return sum(stars) / len(stars), len(stars)
+            return None, None
+        except requests.exceptions.RequestException as e:
+            logger.warning("  Exact stats %s: %s", location_name, e)
+            time.sleep(2 * (attempt + 1))
+    return None, None
+
+
+def get_location_avg_rating(creds, account_name, location_name):
+    """Fetch the overall average star rating for a location from the GBP API."""
+    return get_location_stats(creds, account_name, location_name)[0]
 
 
 def fetch_reviews_since(creds, account_name, location_name, since_dt):
@@ -626,7 +673,7 @@ def log_to_sheet(creds, location_title, review):
 
 def send_daily_summary(creds, accounts):
     """
-    Fetch review counts for the 7 clinics and post a summary table to Slack.
+    Fetch review counts for the 11 clinics and post a summary table to Slack.
 
     Covers:
       Yesterday — reviews whose createTime fell in the previous IST calendar day
@@ -748,6 +795,67 @@ def send_daily_summary(creds, accounts):
 
     post_daily_summary_to_slack(date_display, clinic_rows, totals_row)
     logger.info("Daily summary complete.")
+
+
+def update_gmb_stats(creds, accounts):
+    """
+    Overwrite the "GMB Stats" tab with each summary clinic's current Google
+    rating and review count (one row per clinic, SUMMARY_CLINICS order).
+    Never touches the "Reviews" tab. A clinic with no matching location or a
+    failed API call gets blank cells, which the Apps Script renders as "—".
+    """
+    found = {}
+    for account in accounts:
+        try:
+            locations = get_locations(creds, account["name"])
+        except requests.exceptions.HTTPError as e:
+            logger.warning("GMB stats: could not fetch locations: %s", e)
+            continue
+        for location in locations:
+            short = get_clinic_short_name(location.get("title", ""))
+            if not short or short in found:
+                continue
+            api_avg, api_count = get_location_stats(creds, account["name"], location["name"])
+            exact_avg, exact_count = get_location_exact_stats(
+                creds, account["name"], location["name"]
+            )
+            # Prefer the exact figures, but only if the review count agrees
+            # with Google's own total (guards against a partial fetch).
+            if exact_avg is not None and (api_count is None or exact_count == api_count):
+                found[short] = (round(exact_avg, 4), exact_count)
+            else:
+                found[short] = (api_avg, api_count)
+
+    updated = datetime.now(timezone.utc).astimezone(IST).strftime("%b %d, %Y %I:%M %p")
+    rows = [["Clinic", "GMB Rating (exact avg)", "GMB Reviews", "Updated At (IST)"]]
+    for name in SUMMARY_CLINICS:
+        rating, count = found.get(name, (None, None))
+        rows.append([
+            name,
+            rating if rating is not None else "",
+            count if count is not None else "",
+            updated,
+        ])
+
+    headers = {"Authorization": f"Bearer {creds.token}", "Content-Type": "application/json"}
+    base = f"{SHEETS_API_BASE}/{SPREADSHEET_ID}"
+    try:
+        # Create the tab on first use (a 400 "already exists" is fine).
+        requests.post(
+            f"{base}:batchUpdate", headers=headers, timeout=30,
+            json={"requests": [{"addSheet": {"properties": {"title": GMB_STATS_TAB}}}]},
+        )
+        resp = requests.put(
+            f"{base}/values/'{GMB_STATS_TAB}'!A1",
+            headers=headers, params={"valueInputOption": "RAW"},
+            json={"values": rows}, timeout=30,
+        )
+        if resp.status_code == 200:
+            logger.info("GMB stats updated for %d clinic(s)", len(found))
+        else:
+            logger.warning("GMB stats write failed (%s): %s", resp.status_code, resp.text)
+    except requests.exceptions.RequestException as e:
+        logger.warning("GMB stats write error: %s", e)
 
 
 def _test_daily_summary():
@@ -982,6 +1090,9 @@ def main():
     # Step 5: Update last-run timestamp and save state
     state["last_run"] = datetime.now(timezone.utc).isoformat()
     save_processed(state)
+
+    # Step 5b: Refresh the GMB Stats tab (current Google rating + review count)
+    update_gmb_stats(creds, accounts)
 
     # Step 6: Log summary
     logger.info("-" * 40)
